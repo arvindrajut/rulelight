@@ -1,0 +1,13 @@
+{
+  "name": "rulelight",
+  "owner": {
+    "name": "Arvind Raju Tadi"
+  },
+  "plugins": [
+    {
+      "name": "rulelight",
+      "source": "./",
+      "description": "One light per rule in your CLAUDE.md. It turns red the moment the agent breaks that rule."
+    }
+  ]
+}

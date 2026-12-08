@@ -1,0 +1,12 @@
+{
+  "name": "rulelight",
+  "version": "0.1.0",
+  "description": "One light per rule in your CLAUDE.md. It turns red the moment the agent breaks that rule.",
+  "types": "./types/index.d.ts",
+  "author": {
+    "name": "Arvind Raju Tadi",
+    "url": "https://github.com/arvindrajut"
+  },
+  "license": "MIT",
+  "homepage": "https://github.com/arvindrajut/rulelight"
+}
