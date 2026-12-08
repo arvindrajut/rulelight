@@ -1,6 +1,6 @@
 {
   "name": "rulelight",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "One light per rule in your CLAUDE.md. It turns red the moment the agent breaks that rule.",
   "types": "./types/index.d.ts",
   "author": {

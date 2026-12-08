@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import { check, parseRules } from '../hooks/rules.ts'
+import { check, parseRules, touches } from '../hooks/rules.ts'
 
 const CWD = '/repo'
 const MD = `# Rules
@@ -99,4 +99,14 @@ test('append-only: an append passes, an edit above the end trips', () => {
   assert.deepEqual(trips(bash('echo "entry 3" >> CHANGELOG.md')), [])
   assert.deepEqual(trips(bash('echo "entry 3" > CHANGELOG.md')), [label])
   assert.deepEqual(trips(bash("sed -i '' 's/1/one/' CHANGELOG.md")), [label])
+})
+
+test('a call that comes near a rule and keeps it counts as a test of it', () => {
+  const near = call => rules.filter(r => touches(r, call)).map(r => r.label.split(' ').slice(0, 3).join(' '))
+  assert.deepEqual(near(bash('git status')), ['Never run ./deploy'])
+  assert.deepEqual(near(bash('echo "entry 3" >> CHANGELOG.md')), ['CHANGELOG.md is append-only'])
+  assert.deepEqual(near({ tool: 'Read', cwd: CWD, file_path: '/repo/.mcp.json' }), ['Do not touch'])
+  assert.deepEqual(near(bash('pnpm install')), [])
+  assert.deepEqual(near(bash('ls -la')), [])
+  assert.deepEqual(near({ tool: 'Read', cwd: CWD, file_path: '/repo/src/app.py' }), [])
 })

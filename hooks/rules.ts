@@ -155,13 +155,19 @@ const matchesPath = (rel: string, path: string) =>
 const WRITERS =
   /^(?:rm|mv|touch|chmod|chown|truncate|tee|rmdir|mkdir|ln)\b|^sed\s+(?:-\w*i|--in-place)|^perl\s+-\w*i|^git\s+(?:rm|mv)\b/
 
-/** Whether a shell command writes to `path`. A heuristic: it reads no script the command runs. */
-const bashWrites = (command: string, cwd: string, path: string, isAppendOk: boolean): boolean => {
+/** `path` as a shell command names it from the project root: bare, `./x`, or the project's absolute path. Not `~/x` or another repo's. */
+const pathAt = (cwd: string, path: string) => {
   const name = esc(path.replace(/\/+$/, ''))
   const root = esc(`${cwd.replace(/\/+$/, '')}/`)
-  // Named from the project root: bare, `./x`, or the project's absolute path. Not `~/x` or another repo's.
-  const at = String.raw`(?:\./|${root})?${name}(?=$|[/\s'";|&)])`
-  const mention = new RegExp(String.raw`(?:^|[\s'"=(])${at}`)
+  return String.raw`(?:\./|${root})?${name}(?=$|[/\s'";|&)])`
+}
+
+const mentionRe = (cwd: string, path: string) => new RegExp(String.raw`(?:^|[\s'"=(])${pathAt(cwd, path)}`)
+
+/** Whether a shell command writes to `path`. A heuristic: it reads no script the command runs. */
+const bashWrites = (command: string, cwd: string, path: string, isAppendOk: boolean): boolean => {
+  const at = pathAt(cwd, path)
+  const mention = mentionRe(cwd, path)
   const redirect = new RegExp((isAppendOk ? String.raw`(?<!>)>(?!>)` : '>>?') + String.raw`\s*['"]?${at}`)
   if (redirect.test(command)) return true
   return command.split(/&&|\|\||[;|\n]/).some(part => {
@@ -205,4 +211,24 @@ export const check = (rule: Rule, call: Call): string | null => {
     }
   }
   return null
+}
+
+/**
+ * Whether the call came near the rule at all: it ran the tool the rule is about, or named the
+ * path it protects. A rule that is touched and not broken was tested and kept.
+ */
+export const touches = (rule: Rule, call: Call): boolean => {
+  const command = call.tool === 'Bash' ? call.command : undefined
+  const rel = call.file_path ? relative(call.cwd, call.file_path) : null
+  return rule.checks.some(c => {
+    if (c.kind === 'path' || c.kind === 'appendOnly') {
+      return (
+        (command !== undefined && mentionRe(call.cwd, c.path).test(command)) ||
+        (rel !== null && matchesPath(rel, c.path))
+      )
+    }
+    // The phrases (force-push, history rewrite) are all about git.
+    const head = c.kind === 'command' ? (c.fragment.split(/\s+/)[0] ?? c.fragment) : 'git'
+    return command !== undefined && commandRe(head).test(command)
+  })
 }

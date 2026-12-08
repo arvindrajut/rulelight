@@ -47,7 +47,12 @@ Rules it cannot turn into a check ("small commits that say why") are listed as "
 
 ## Using it
 
-- **The lights.** One per checkable rule. Click a light to see its rule and what broke it.
+- **The lights.** One per checkable rule, in three states:
+  - *Hollow*: armed, but no call has come near this rule yet.
+  - *Green*: a call involved this rule and kept it, such as a `git status` under a rule about `git reset --hard`.
+  - *Red*: a call broke it.
+- **The counter** shows how many tool calls have been checked, so you can see it working.
+- Click a light to see its rule, how often it was tested, and what broke it.
 - **Rules** lists every rule, including the ones it cannot check.
 - **The level button** cycles through three levels:
   - *Flag only* (the default): the light turns red.

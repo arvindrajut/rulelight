@@ -30,7 +30,7 @@ test('a light per rule, red once a call breaks it', async ($, on) => {
 
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ ...BAND, surface })
-    expect((await ui.find({ type: 'Text', text: /rules kept/ }))?.text).toContain('2 rules kept · 1 not checkable')
+    expect((await ui.find({ type: 'Text', text: /rules kept/ }))?.text).toContain('2 rules kept · 0 calls checked · 1 not checkable')
     await ui.unmount()
   }
 
@@ -40,15 +40,17 @@ test('a light per rule, red once a call breaks it', async ($, on) => {
   expect(flagged.context).toBeUndefined()
   // Reading the script is no run of it.
   await $.tool.call({ tool: 'Bash', command: 'cat ./deploy', tool_use_id: 't2' })
+  // Reading the protected file comes near its rule and keeps it.
+  await $.tool.call({ tool: 'Bash', command: 'cat .env', tool_use_id: 't2b' })
 
   const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
-  expect((await ui.find({ type: 'Text', text: /broken/ }))?.text).toContain('1 of 2 rules broken')
+  expect((await ui.find({ type: 'Text', text: /broken/ }))?.text).toContain('1 of 2 rules broken · 3 calls checked')
 
   // A light is a button: pressing it names its rule.
   await ui.press({ key: 'rule-0' })
   expect((await ui.find({ type: 'Text', text: /Never run/ }))?.text).toContain('broken 1×')
   await ui.press({ key: 'rule-1' })
-  expect((await ui.find({ type: 'Text', text: /Do not touch/ }))?.text).toContain('kept')
+  expect((await ui.find({ type: 'Text', text: /Do not touch/ }))?.text).toContain('kept · tested 1×')
 
   // The list names the rule it cannot check.
   await ui.press({ key: 'open' })

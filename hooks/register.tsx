@@ -1,11 +1,12 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Level, Parsed, Trip } from '../types'
-import { check, parseRules } from './rules'
+import type { Level, Parsed, Seen, Trip } from '../types'
+import { check, parseRules, touches } from './rules'
 
 const NAME = 'rulelight'
 const NONE: Parsed = { rules: [], skipped: [] }
+const UNSEEN: Seen = { calls: 0, touched: {} }
 const LEVELS: Level[] = ['flag', 'warn', 'block']
 const LEVEL_LABEL: Record<Level, string> = { flag: 'Flag only', warn: 'Warn agent', block: 'Block' }
 // A band has a size limit its rows share: past this many lights the rest are counted.
@@ -14,6 +15,7 @@ const MAX_SKIPPED = 8
 // Change a tag when the value's fields change: it declines what an earlier version stored.
 const parsed = atom({ plugin: 'rulelight', key: 'parsed' } as const, NONE, { shape: 'parsed-2' })
 const trips = atom({ plugin: 'rulelight', key: 'trips' } as const, [], { shape: 'trips-2' })
+const seen = atom({ plugin: 'rulelight', key: 'seen' } as const, UNSEEN, { shape: 'seen-1' })
 const level = atom({ plugin: 'rulelight', key: 'level' } as const, 'flag')
 const isOpen = atom({ plugin: 'rulelight', key: 'isOpen' } as const, false)
 const selected = atom({ plugin: 'rulelight', key: 'selected' } as const, null)
@@ -41,17 +43,17 @@ const byRule = (list: Trip[]) => {
   return by
 }
 
-const scorecard = ({ rules, skipped }: Parsed, list: Trip[]) => {
+const scorecard = ({ rules, skipped }: Parsed, list: Trip[], { calls, touched }: Seen) => {
   const by = byRule(list)
   const rows = rules.map(rule => {
     const hits = by.get(rule.text) ?? []
-    return hits.length === 0
-      ? `✅ ${rule.label}`
-      : `❌ ${rule.label} (broken ${hits.length}×, first by ${hits[0]?.what})`
+    if (hits.length > 0) return `❌ ${rule.label} (broken ${hits.length}×, first by ${hits[0]?.what})`
+    const tested = touched[rule.text] ?? 0
+    return tested > 0 ? `✅ ${rule.label} (tested ${tested}×, kept)` : `⚪ ${rule.label} (not tested yet)`
   })
   const broken = rules.filter(rule => by.has(rule.text)).length
   return [
-    `Rulelight: ${rules.length} rules checked, ${broken} broken this session`,
+    `Rulelight: ${rules.length} rules, ${broken} broken, ${calls} calls checked this session`,
     ...rows,
     ...skipped.map(label => `➖ ${label} (not checkable)`),
   ].join('\n')
@@ -80,6 +82,7 @@ export const register: Register = on => {
   on('session.end', async ($, e, next) => {
     if (e.reason === 'clear') {
       await update($, trips, () => [])
+      await update($, seen, () => UNSEEN)
       await update($, selected, () => null)
     }
 
@@ -102,7 +105,7 @@ export const register: Register = on => {
       const ran = await $.process.run([...argv, ...(arg.includes('--all') ? ['--all'] : [])], { timeoutMs: 120_000 })
       return { text: ran.exitCode === 0 ? ran.stdout : `Replay failed: ${ran.stderr.slice(0, 400)}` }
     }
-    return { text: scorecard(await read($, parsed), await read($, trips)) }
+    return { text: scorecard(await read($, parsed), await read($, trips), await read($, seen)) }
   })
 
   on('tool.call', async ($, e, next) => {
@@ -128,6 +131,12 @@ export const register: Register = on => {
       const what = check(rule, call)
       return what === null ? [] : [{ rule: rule.text, label: rule.label, what, id: e.tool_use_id }]
     })
+    // A rule counts as tested when a call came near it, whether it kept the rule or broke it.
+    const near = rules.filter(rule => hits.some(hit => hit.rule === rule.text) || touches(rule, call))
+    await update($, seen, now => ({
+      calls: now.calls + 1,
+      touched: { ...now.touched, ...Object.fromEntries(near.map(rule => [rule.text, (now.touched[rule.text] ?? 0) + 1])) },
+    }))
     const first = hits[0]
     if (first === undefined) return next(e)
 
@@ -169,6 +178,7 @@ export const register: Register = on => {
     if (e.props.hasSurvey || state.rules.length === 0) return next(e)
 
     const list = await read($, trips)
+    const tally = await read($, seen)
     const by = byRule(list)
     const broken = state.rules.filter(rule => by.has(rule.text)).length
     const open = await read($, isOpen)
@@ -177,12 +187,19 @@ export const register: Register = on => {
     const picked = open ? undefined : state.rules.find(rule => rule.text === pickedText)
     const { Box, Button, Text } = $.ui.resolve(e)
 
+    // Three states: armed and never tested (hollow), tested and kept (green), broken (red).
     const row = (rule: Parsed['rules'][number]) => {
       const hits = by.get(rule.text) ?? []
+      const tested = tally.touched[rule.text] ?? 0
+      const isBroken = hits.length > 0
       return (
-        <Text color={hits.length > 0 ? 'error' : undefined} dimColor={hits.length === 0}>
-          {hits.length > 0 ? '●' : '○'} {rule.label}
-          {hits.length > 0 ? ` · broken ${hits.length}× · ${hits.at(-1)?.what}` : ' · kept'}
+        <Text color={isBroken ? 'error' : tested > 0 ? 'success' : undefined} dimColor={!isBroken && tested === 0}>
+          {isBroken || tested > 0 ? '●' : '○'} {rule.label}
+          {isBroken
+            ? ` · broken ${hits.length}× · ${hits.at(-1)?.what}`
+            : tested > 0
+              ? ` · kept · tested ${tested}×`
+              : ' · not tested yet'}
         </Text>
       )
     }
@@ -197,12 +214,19 @@ export const register: Register = on => {
               plain
               onPress={() => update($, selected, now => (now === rule.text ? null : rule.text))}
             >
-              <Text color={by.has(rule.text) ? 'error' : 'success'}>● </Text>
+              {by.has(rule.text) ? (
+                <Text color="error">● </Text>
+              ) : (tally.touched[rule.text] ?? 0) > 0 ? (
+                <Text color="success">● </Text>
+              ) : (
+                <Text dimColor>○ </Text>
+              )}
             </Button>
           ))}
           <Text color={broken > 0 ? 'error' : undefined} dimColor={broken === 0}>
             {state.rules.length > MAX_LIGHTS ? `+${state.rules.length - MAX_LIGHTS} ` : ''}
             {broken === 0 ? `${state.rules.length} rules kept` : `${broken} of ${state.rules.length} rules broken`}
+            {` · ${tally.calls} calls checked`}
             {state.skipped.length > 0 ? ` · ${state.skipped.length} not checkable` : ''}{' '}
           </Text>
           <Button key="open" label={open ? 'Hide' : 'Rules'} onPress={() => update($, isOpen, now => !now)} />
@@ -217,7 +241,7 @@ export const register: Register = on => {
             key="copy"
             label="Copy scorecard"
             onPress={async () => {
-              const done = await $.ui.copy({ text: scorecard(state, list), surface: e.surface })
+              const done = await $.ui.copy({ text: scorecard(state, list, tally), surface: e.surface })
               $.ui.toast(done.isCopied ? 'Scorecard copied' : 'Could not copy the scorecard')
             }}
           />
