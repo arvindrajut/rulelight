@@ -97,7 +97,7 @@ for (const dir of existsSync(projects) ? readdirSync(projects) : []) {
 }
 
 const rulesTotal = [...projectsSeen].reduce((n, cwd) => n + rulesAt(cwd).rules.length, 0)
-const unchecked = [...projectsSeen].reduce((n, cwd) => n + rulesAt(cwd).unchecked, 0)
+const unchecked = [...projectsSeen].reduce((n, cwd) => n + rulesAt(cwd).skipped.length, 0)
 const broken = [...tallies.values()].sort((a, b) => b.sessions.size - a.sessions.size || b.trips - a.trips)
 
 console.log(`Rulelight replay: ${isAll ? `${projectsSeen.size} projects` : target}`)

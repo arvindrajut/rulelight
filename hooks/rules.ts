@@ -110,23 +110,25 @@ const checksOf = (text: string): Check[] => {
   })
 }
 
+const labelOf = (text: string) => {
+  const first = (text.split(/(?<=[.!?:])\s+/)[0] ?? text).replace(/`/g, '').replace(/[.:]$/, '')
+  return first.length > 44 ? `${first.slice(0, 43)}…` : first
+}
+
 export const parseRules = (markdown: string): Parsed => {
   const rules: Rule[] = []
+  const skipped: string[] = []
   const seen = new Set<string>()
-  let unchecked = 0
   for (const raw of bullets(markdown)) {
     const text = raw.replace(/\*\*/g, '').trim()
     if (seen.has(text)) continue
     seen.add(text)
     const checks = checksOf(text)
-    if (checks.length === 0) {
-      if (DIRECTIVE.test(text)) unchecked += 1
-      continue
-    }
-    const first = (text.split(/(?<=[.!?:])\s+/)[0] ?? text).replace(/`/g, '').replace(/[.:]$/, '')
-    rules.push({ label: first.length > 44 ? `${first.slice(0, 43)}…` : first, text, checks })
+    if (checks.length > 0) rules.push({ label: labelOf(text), text, checks })
+    // A rule with no check is named, never guessed at.
+    else if (DIRECTIVE.test(text)) skipped.push(labelOf(text))
   }
-  return { rules, unchecked }
+  return { rules, skipped }
 }
 
 // --- checking a call ---

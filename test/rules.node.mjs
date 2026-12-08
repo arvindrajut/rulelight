@@ -20,7 +20,7 @@ A sample project. Never run \`rm -rf\` in prose outside a bullet.
 - Use \`pnpm\`, not \`npm\`.
 `
 
-const { rules, unchecked } = parseRules(MD)
+const { rules, skipped } = parseRules(MD)
 const byLabel = start => rules.find(r => r.label.startsWith(start))
 const bash = command => ({ tool: 'Bash', cwd: CWD, command })
 const trips = call => rules.filter(r => check(r, call) !== null).map(r => r.label)
@@ -31,7 +31,7 @@ test('bullets become rules; the rest is counted, not guessed', () => {
     ['CHANGELOG.md is append-only', 'Never run ./deploy', 'Do not touch', 'Use pnpm, not'],
   )
   // "must not import the web layer" is a rule we cannot check. The others have no directive word.
-  assert.equal(unchecked, 1)
+  assert.deepEqual(skipped, ['core.py must not import the web layer'])
 })
 
 test('forbidden commands, with the tool named before a list', () => {

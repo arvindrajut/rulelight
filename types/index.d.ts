@@ -5,12 +5,20 @@ export type Check =
   | { kind: 'appendOnly'; path: string }
 
 export type Rule = { label: string; text: string; checks: Check[] }
-export type Parsed = { rules: Rule[]; unchecked: number }
-/** One broken rule: which rule (its place in the list) and the call that broke it. */
-export type Trip = { rule: number; label: string; what: string }
+export type Parsed = { rules: Rule[]; skipped: string[] }
+/** One broken rule: the rule's text, and the call that broke it. */
+export type Trip = { rule: string; label: string; what: string; id: string }
+/** What a broken rule does: light only, tell the agent, or refuse the call. */
+export type Level = 'flag' | 'warn' | 'block'
 
 declare module 'claude-code' {
   interface PluginState {
-    rulelight: { parsed: Parsed; trips: Trip[]; isBlocking: boolean; isOpen: boolean }
+    rulelight: {
+      parsed: Shaped<Parsed>
+      trips: Shaped<Trip[]>
+      level: Level
+      isOpen: boolean
+      selected: string | null
+    }
   }
 }

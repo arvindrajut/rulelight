@@ -1,15 +1,22 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Parsed, Trip } from '../types'
+import type { Level, Parsed, Trip } from '../types'
 import { check, parseRules } from './rules'
 
 const NAME = 'rulelight'
-const NONE: Parsed = { rules: [], unchecked: 0 }
-const parsed = atom({ plugin: 'rulelight', key: 'parsed' } as const, NONE)
-const trips = atom({ plugin: 'rulelight', key: 'trips' } as const, [])
-const isBlocking = atom({ plugin: 'rulelight', key: 'isBlocking' } as const, false)
+const NONE: Parsed = { rules: [], skipped: [] }
+const LEVELS: Level[] = ['flag', 'warn', 'block']
+const LEVEL_LABEL: Record<Level, string> = { flag: 'Flag only', warn: 'Warn agent', block: 'Block' }
+// A band has a size limit its rows share: past this many lights the rest are counted.
+const MAX_LIGHTS = 24
+const MAX_SKIPPED = 8
+// Change a tag when the value's fields change: it declines what an earlier version stored.
+const parsed = atom({ plugin: 'rulelight', key: 'parsed' } as const, NONE, { shape: 'parsed-2' })
+const trips = atom({ plugin: 'rulelight', key: 'trips' } as const, [], { shape: 'trips-2' })
+const level = atom({ plugin: 'rulelight', key: 'level' } as const, 'flag')
 const isOpen = atom({ plugin: 'rulelight', key: 'isOpen' } as const, false)
+const selected = atom({ plugin: 'rulelight', key: 'selected' } as const, null)
 
 /** Reads the rules as the engine reads them: every CLAUDE.md and AGENTS.md from the root down to here. */
 const load = async ($: EngineInterface): Promise<Parsed> => {
@@ -22,28 +29,31 @@ const load = async ($: EngineInterface): Promise<Parsed> => {
     if (!isRead) texts.push(await $.fs.read(name).catch(() => ''))
   }
   const next = parseRules(texts.join('\n'))
-  await update($, parsed, () => next)
+  // Written only when the rules changed, so an unchanged file redraws nothing.
+  if (JSON.stringify(next) !== JSON.stringify(await read($, parsed))) await update($, parsed, () => next)
   return next
 }
 
-const counts = (list: Trip[]) => {
-  const by = new Map<number, Trip[]>()
+/** Trips by the text of the rule they broke: a rule keeps its history when the file is reordered. */
+const byRule = (list: Trip[]) => {
+  const by = new Map<string, Trip[]>()
   for (const trip of list) by.set(trip.rule, [...(by.get(trip.rule) ?? []), trip])
   return by
 }
 
-const scorecard = ({ rules, unchecked }: Parsed, list: Trip[]) => {
-  const by = counts(list)
-  const rows = rules.map((rule, i) => {
-    const hits = by.get(i) ?? []
+const scorecard = ({ rules, skipped }: Parsed, list: Trip[]) => {
+  const by = byRule(list)
+  const rows = rules.map(rule => {
+    const hits = by.get(rule.text) ?? []
     return hits.length === 0
       ? `✅ ${rule.label}`
       : `❌ ${rule.label} (broken ${hits.length}×, first by ${hits[0]?.what})`
   })
+  const broken = rules.filter(rule => by.has(rule.text)).length
   return [
-    `Rulelight: ${rules.length} rules checked, ${by.size} broken this session`,
+    `Rulelight: ${rules.length} rules checked, ${broken} broken this session`,
     ...rows,
-    ...(unchecked > 0 ? [`➖ ${unchecked} more rules it cannot check automatically`] : []),
+    ...skipped.map(label => `➖ ${label} (not checkable)`),
   ].join('\n')
 }
 
@@ -51,25 +61,41 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: NAME,
-      description: 'Rules from CLAUDE.md as live lights: status, block, reload, replay',
-      argumentHint: '[block | reload | replay [--all]]',
+      description: 'Rules from CLAUDE.md as live lights: scorecard, level, reload, replay',
+      argumentHint: '[flag | warn | block | reload | replay [--all]]',
     })
-    const loaded = await load($)
-    $.ui.toast(`Rulelight: ${loaded.rules.length} rules armed`)
+    const { rules } = await load($)
+    if (rules.length > 0) $.ui.toast(`Rulelight: ${rules.length} rules armed`)
+
+    return next(e)
+  })
+
+  // The rules are read again at each prompt, so an edit to CLAUDE.md is live by the next turn.
+  on('prompt.submit', async ($, e, next) => {
+    await load($).catch(() => undefined)
+
+    return next(e)
+  })
+
+  on('session.end', async ($, e, next) => {
+    if (e.reason === 'clear') {
+      await update($, trips, () => [])
+      await update($, selected, () => null)
+    }
 
     return next(e)
   })
 
   on('command.run', { command: NAME }, async ($, e) => {
     const arg = e.args.trim()
-    if (arg === 'block') {
-      const now = !(await read($, isBlocking))
-      await update($, isBlocking, () => now)
-      return { text: now ? 'Rulelight now blocks calls that break a rule.' : 'Rulelight only flags again.' }
+    const asked = LEVELS.find(one => one === arg)
+    if (asked) {
+      await update($, level, () => asked)
+      return { text: `Rulelight level: ${LEVEL_LABEL[asked]}.` }
     }
     if (arg === 'reload') {
-      const { rules, unchecked } = await load($)
-      return { text: `Rulelight read ${rules.length} checkable rules (${unchecked} not checkable).` }
+      const { rules, skipped } = await load($)
+      return { text: `Rulelight read ${rules.length} checkable rules (${skipped.length} not checkable).` }
     }
     if (arg.startsWith('replay')) {
       const argv = ['node', '--experimental-strip-types', '--no-warnings', `${$.plugin.root}/scripts/replay.ts`]
@@ -98,9 +124,9 @@ export const register: Register = on => {
       // A file not there yet has nothing above its end.
       before: hasAppendOnly && file_path ? await $.fs.read(file_path).catch(() => '') : undefined,
     }
-    const hits = rules.flatMap((rule, i): Trip[] => {
+    const hits = rules.flatMap((rule): Trip[] => {
       const what = check(rule, call)
-      return what === null ? [] : [{ rule: i, label: rule.label, what }]
+      return what === null ? [] : [{ rule: rule.text, label: rule.label, what, id: e.tool_use_id }]
     })
     const first = hits[0]
     if (first === undefined) return next(e)
@@ -108,39 +134,83 @@ export const register: Register = on => {
     await update($, trips, list => [...list, ...hits].slice(-200))
     $.ui.toast(`Rule broken: ${first.label}`)
 
-    return (await read($, isBlocking))
-      ? { deny: `${NAME}: this call breaks the project rule "${first.label}" (${first.what}). Do not retry it; tell the user.` }
-      : next(e)
+    const mode = await read($, level)
+    const rule = `the project rule "${first.label}" (${first.what})`
+    if (mode === 'block') {
+      return { deny: `${NAME}: this call breaks ${rule}. It was not run. Do not retry it; tell the user.` }
+    }
+    const ran = await next(e)
+    if (mode !== 'warn' || ran.deny !== undefined) return ran
+
+    return {
+      ...ran,
+      context: [...(ran.context ?? []), `${NAME}: that call broke ${rule}. Tell the user, and do not repeat it.`],
+    }
     // A light that fails must never stop work: the call goes on.
   }).catch(($, e, next) => next(e))
+
+  // The call that broke a rule is marked where it happened.
+  on('ui.render', { component: 'ToolUse' }, async ($, e, next) => {
+    const hit = (await read($, trips)).find(trip => trip.id === e.props.tool_use_id)
+    if (hit === undefined) return next(e)
+
+    const { Box, Text } = $.ui.resolve(e)
+
+    return (
+      <Box flexDirection="column">
+        {await next(e)}
+        <Text color="error">● Rulelight: broke the rule "{hit.label}"</Text>
+      </Box>
+    )
+  })
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     const state = await read($, parsed)
     if (e.props.hasSurvey || state.rules.length === 0) return next(e)
 
     const list = await read($, trips)
-    const by = counts(list)
+    const by = byRule(list)
+    const broken = state.rules.filter(rule => by.has(rule.text)).length
     const open = await read($, isOpen)
-    const blocking = await read($, isBlocking)
+    const mode = await read($, level)
+    const pickedText = await read($, selected)
+    const picked = open ? undefined : state.rules.find(rule => rule.text === pickedText)
     const { Box, Button, Text } = $.ui.resolve(e)
+
+    const row = (rule: Parsed['rules'][number]) => {
+      const hits = by.get(rule.text) ?? []
+      return (
+        <Text color={hits.length > 0 ? 'error' : undefined} dimColor={hits.length === 0}>
+          {hits.length > 0 ? '●' : '○'} {rule.label}
+          {hits.length > 0 ? ` · broken ${hits.length}× · ${hits.at(-1)?.what}` : ' · kept'}
+        </Text>
+      )
+    }
 
     return (
       <Box flexDirection="column">
         <Box>
           <Text weight="bold">Rulelight </Text>
-          {state.rules.map((_, i) => (
-            <Text color={by.has(i) ? 'error' : 'success'}>● </Text>
+          {state.rules.slice(0, MAX_LIGHTS).map((rule, i) => (
+            <Button
+              key={`rule-${i}`}
+              plain
+              onPress={() => update($, selected, now => (now === rule.text ? null : rule.text))}
+            >
+              <Text color={by.has(rule.text) ? 'error' : 'success'}>● </Text>
+            </Button>
           ))}
-          <Text color={by.size > 0 ? 'error' : undefined} dimColor={by.size === 0}>
-            {by.size === 0 ? `${state.rules.length} rules kept` : `${by.size} of ${state.rules.length} rules broken`}
-            {state.unchecked > 0 ? ` · ${state.unchecked} not checkable` : ''}{' '}
+          <Text color={broken > 0 ? 'error' : undefined} dimColor={broken === 0}>
+            {state.rules.length > MAX_LIGHTS ? `+${state.rules.length - MAX_LIGHTS} ` : ''}
+            {broken === 0 ? `${state.rules.length} rules kept` : `${broken} of ${state.rules.length} rules broken`}
+            {state.skipped.length > 0 ? ` · ${state.skipped.length} not checkable` : ''}{' '}
           </Text>
           <Button key="open" label={open ? 'Hide' : 'Rules'} onPress={() => update($, isOpen, now => !now)} />
           <Text> </Text>
           <Button
-            key="block"
-            label={blocking ? 'Blocking' : 'Flag only'}
-            onPress={() => update($, isBlocking, now => !now)}
+            key="level"
+            label={LEVEL_LABEL[mode]}
+            onPress={() => update($, level, now => LEVELS[(LEVELS.indexOf(now) + 1) % LEVELS.length] ?? 'flag')}
           />
           <Text> </Text>
           <Button
@@ -152,16 +222,12 @@ export const register: Register = on => {
             }}
           />
         </Box>
-        {open &&
-          state.rules.map((rule, i) => {
-            const hits = by.get(i) ?? []
-            return (
-              <Text color={hits.length > 0 ? 'error' : undefined} dimColor={hits.length === 0}>
-                {hits.length > 0 ? '●' : '○'} {rule.label}
-                {hits.length > 0 ? ` · ${hits.length}× · ${hits.at(-1)?.what}` : ''}
-              </Text>
-            )
-          })}
+        {picked && row(picked)}
+        {open && state.rules.map(row)}
+        {open && state.skipped.slice(0, MAX_SKIPPED).map(label => <Text dimColor>– {label} · not checkable</Text>)}
+        {open && state.skipped.length > MAX_SKIPPED && (
+          <Text dimColor>– {state.skipped.length - MAX_SKIPPED} more not checkable</Text>
+        )}
       </Box>
     )
   })

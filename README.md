@@ -22,6 +22,17 @@ claude plugin install rulelight --marketplace arvindrajut/rulelight
 
 In the desktop app, where `/plugin` does not run: click + next to the prompt box, then Plugins, Add marketplace with `arvindrajut/rulelight`, then Add plugin.
 
+## Safe by default
+
+- **It only watches.** Out of the box a broken rule turns a light red and nothing else. It stops a call only after you choose Block.
+- **It fails open.** If Rulelight itself errors, the tool call goes on as if it were not installed.
+- **Nothing leaves your machine.** It makes no network requests. It reads `CLAUDE.md`, `AGENTS.md` and the inputs of the agent's tool calls, and keeps its state in the session.
+- **No model, no cost.** The checks are pattern matches. They use no tokens.
+- **A project with no checkable rules shows no band.**
+- **Small enough to read.** The checks are in `hooks/rules.ts` and the band in `hooks/register.tsx`.
+
+To remove it: `claude plugin uninstall rulelight`.
+
 ## What it checks
 
 | A rule like | Becomes |
@@ -32,21 +43,28 @@ In the desktop app, where `/plugin` does not run: click + next to the prompt box
 | `CHANGELOG.md` is append-only | edits above the last line are flagged |
 | Use `pnpm`, not `npm` | a forbidden command |
 
-Rules it cannot turn into a check ("small commits that say why") are counted as "not checkable". They are never guessed at.
+Rules it cannot turn into a check ("small commits that say why") are listed as "not checkable". They are never guessed at, and never shown as a green light.
 
 ## Using it
 
-- **Rules** lists each rule and the call that broke it.
-- **Flag only / Blocking** switches between flagging a rule-breaking call and refusing it.
+- **The lights.** One per checkable rule. Click a light to see its rule and what broke it.
+- **Rules** lists every rule, including the ones it cannot check.
+- **The level button** cycles through three levels:
+  - *Flag only* (the default): the light turns red.
+  - *Warn agent*: the call runs, and the agent is told which rule it broke so it can stop and tell you.
+  - *Block*: the call is refused before it runs.
+- **In the transcript**, the tool call that broke a rule gets a red line under it naming the rule.
 - **Copy scorecard** copies the session's results as text.
-- `/rulelight` prints the scorecard. `/rulelight block` toggles blocking. `/rulelight reload` reads the rules again.
-- `/rulelight replay` scores this project's past sessions against today's rules; `--all` does every project. It needs Node 22.6 or later and sends nothing anywhere.
+- Edits to `CLAUDE.md` are picked up at your next prompt. `/clear` resets the lights.
+
+Commands: `/rulelight` prints the scorecard. `/rulelight flag`, `warn` or `block` sets the level. `/rulelight reload` reads the rules again. `/rulelight replay` scores this project's past sessions against today's rules; `--all` does every project. Replay needs Node 22.6 or later and reads only the transcripts already on your disk.
 
 ## Limits
 
-- The checks are pattern matches on tool calls, with no model involved. A file written from inside a script (a Python heredoc, say) is not seen.
+- The checks match the text of tool calls. A file written from inside a script (a Python heredoc, say) is not seen, and a rule can be phrased in a way the parser does not recognise.
 - Only rules written as list items are read.
-- Replay uses the rules as written today, not as they stood when each session ran, and a flagged call may be one the user asked for.
+- A red light means "this call matched a rule", not "the agent did wrong": you may have asked for that call.
+- Replay uses the rules as written today, not as they stood when each session ran.
 
 ## Related work
 
