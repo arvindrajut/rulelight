@@ -13,6 +13,8 @@ export type Call = {
   content?: string
   /** The file's content before the call, when the caller could read it. */
   before?: string
+  /** The `first` commands of ordering rules that have run since the last file edit. */
+  done?: string[]
 }
 
 const NEG = /\b(?:never|do not|don't|must not|should not|shouldn't)\b/i
@@ -34,6 +36,24 @@ const PHRASES: { when: RegExp; label: string; source: string }[] = [
     source: String.raw`\bgit\s+(?:rebase|filter-branch|filter-repo)\b|\bgit\s+commit\b[^;&|\n]*--amend\b`,
   },
 ]
+
+// "Run `npm test` before committing" and "Never push without running `pnpm lint`".
+const THEN = String.raw`(?:\`([^\`]+)\`|(commit|push)\w*)`
+const FIRST_THEN = new RegExp(String.raw`\`([^\`]+)\`[^\`]*?\bbefore\s+(?:\w+\s+){0,3}?${THEN}`, 'i')
+const THEN_FIRST = new RegExp(
+  String.raw`\b(?:never|do not|don't|must not|should not)\s+(?:\w+\s+){0,2}?${THEN}[^\`]*?\b(?:before|without|until|unless)\b[^\`]*?\`([^\`]+)\``,
+  'i',
+)
+
+const orderOf = (sentence: string): Check | null => {
+  const then = (snippet?: string, word?: string) => snippet?.trim() ?? `git ${(word ?? '').toLowerCase()}`
+  const a = FIRST_THEN.exec(sentence)
+  if (a && /\b(?:run|use|execute|always|must)\b/i.test(sentence) && !NEG.test(sentence.slice(0, a.index))) {
+    return { kind: 'before', first: (a[1] ?? '').trim(), then: then(a[2], a[3]) }
+  }
+  const b = THEN_FIRST.exec(sentence)
+  return b ? { kind: 'before', first: (b[3] ?? '').trim(), then: then(b[1], b[2]) } : null
+}
 
 const isPathLike = (s: string) =>
   !/\s/.test(s) && (s.includes('/') || s.startsWith('.') || /^[\w-]+\.[A-Za-z0-9]+$/.test(s))
@@ -74,6 +94,11 @@ const checksOf = (text: string): Check[] => {
   }
 
   for (const sentence of text.split(/(?<=[.!?])\s+(?=[A-Z])/)) {
+    const order = orderOf(sentence)
+    if (order) {
+      checks.push(order)
+      continue
+    }
     for (const clause of sentence.split(NEG_SPLIT)) {
       if (!NEG.test(clause)) continue
       const isRun = RUN.test(clause)
@@ -97,8 +122,9 @@ const checksOf = (text: string): Check[] => {
       }
     }
     if (RUN.test(sentence)) {
-      for (const m of sentence.matchAll(/(?:instead of|rather than|, not)\s+`([^`]+)`/gi)) {
-        checks.push({ kind: 'command', fragment: (m[1] ?? '').trim() })
+      for (const m of sentence.matchAll(/(?:`([^`]+)`\s*)?(?:instead of|rather than|, not)\s+`([^`]+)`/gi)) {
+        const prefer = m[1]?.trim()
+        checks.push({ kind: 'command', fragment: (m[2] ?? '').trim(), ...(prefer ? { prefer } : {}) })
       }
     }
   }
@@ -188,6 +214,14 @@ export const check = (rule: Rule, call: Call): string | null => {
   const rel = FILE_TOOLS.has(call.tool) && call.file_path ? relative(call.cwd, call.file_path) : null
 
   for (const c of rule.checks) {
+    if (c.kind === 'before') {
+      const then = command === undefined ? null : commandRe(c.then).exec(command)
+      if (!command || !then || call.done?.includes(c.first)) continue
+      // `npm test && git commit` runs the first command in the same call.
+      const first = commandRe(c.first).exec(command)
+      if (first && first.index < then.index) continue
+      return `Bash: ${command.replace(/\s+/g, ' ').slice(0, 60)} · no ${c.first} since the last edit`
+    }
     if (command !== undefined) {
       const isHit =
         c.kind === 'command'
@@ -221,6 +255,9 @@ export const touches = (rule: Rule, call: Call): boolean => {
   const command = call.tool === 'Bash' ? call.command : undefined
   const rel = call.file_path ? relative(call.cwd, call.file_path) : null
   return rule.checks.some(c => {
+    if (c.kind === 'before') {
+      return command !== undefined && (commandRe(c.then).test(command) || commandRe(c.first).test(command))
+    }
     if (c.kind === 'path' || c.kind === 'appendOnly') {
       return (
         (command !== undefined && mentionRe(call.cwd, c.path).test(command)) ||
@@ -229,6 +266,20 @@ export const touches = (rule: Rule, call: Call): boolean => {
     }
     // The phrases (force-push, history rewrite) are all about git.
     const head = c.kind === 'command' ? (c.fragment.split(/\s+/)[0] ?? c.fragment) : 'git'
-    return command !== undefined && commandRe(head).test(command)
+    if (command === undefined) return false
+    // "Use `pnpm`, not `npm`": a pnpm call followed the rule.
+    const prefer = c.kind === 'command' ? c.prefer?.split(/\s+/)[0] : undefined
+    return commandRe(head).test(command) || (prefer !== undefined && commandRe(prefer).test(command))
   })
+}
+
+/** A file edit makes an earlier test or lint run stale: the ordering rules start over. */
+export const isEdit = (call: Call) => FILE_TOOLS.has(call.tool)
+
+/** The `first` commands of ordering rules that this call ran. */
+export const firstsRun = (rules: Rule[], call: Call): string[] => {
+  const command = call.tool === 'Bash' ? call.command : undefined
+  if (command === undefined) return []
+  const firsts = rules.flatMap(rule => rule.checks.flatMap(c => (c.kind === 'before' ? [c.first] : [])))
+  return [...new Set(firsts)].filter(first => commandRe(first).test(command))
 }

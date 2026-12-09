@@ -2,11 +2,13 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
 import type { Level, Parsed, Seen, Trip } from '../types'
-import { NO_PAST, asPast, report, tally } from './history'
+import { NO_PAST, advice, asPast, markdown, report, tally, trend } from './history'
 import type { News } from './history'
-import { check, parseRules, touches } from './rules'
+import { check, firstsRun, isEdit, parseRules, touches } from './rules'
 
 const NAME = 'rulelight'
+const PANE = 'rulelight'
+const PANE_TITLE = 'Rulelight'
 const NONE: Parsed = { rules: [], skipped: [] }
 const UNSEEN: Seen = { calls: 0, touched: {} }
 const LEVELS: Level[] = ['flag', 'warn', 'block']
@@ -18,7 +20,9 @@ const MAX_SKIPPED = 8
 const parsed = atom({ plugin: 'rulelight', key: 'parsed' } as const, NONE, { shape: 'parsed-2' })
 const trips = atom({ plugin: 'rulelight', key: 'trips' } as const, [], { shape: 'trips-2' })
 const seen = atom({ plugin: 'rulelight', key: 'seen' } as const, UNSEEN, { shape: 'seen-1' })
-const past = atom({ plugin: 'rulelight', key: 'past' } as const, NO_PAST, { shape: 'past-1' })
+const past = atom({ plugin: 'rulelight', key: 'past' } as const, NO_PAST, { shape: 'past-2' })
+// The "run this first" commands that have run since the last file edit.
+const done = atom({ plugin: 'rulelight', key: 'done' } as const, [])
 // The folder the session started in names its history; a later `cd` does not move it.
 const home = atom({ plugin: 'rulelight', key: 'home' } as const, null)
 const isCounted = atom({ plugin: 'rulelight', key: 'isCounted' } as const, false)
@@ -59,6 +63,15 @@ const record = async ($: EngineInterface, news: News): Promise<boolean> => {
   return false
 }
 
+/** The history read fresh: another session in this folder may have added to it. */
+const fresh = async ($: EngineInterface) => {
+  const held = await pastKey($).then(key => $.store.get(key)).catch(() => undefined)
+  const now = held === undefined ? await read($, past) : asPast(held)
+  await update($, past, () => now)
+  return now
+}
+const folder = async ($: EngineInterface) => (await read($, home)) ?? (await $.session.cwd())
+
 /** Trips by the text of the rule they broke: a rule keeps its history when the file is reordered. */
 const byRule = (list: Trip[]) => {
   const by = new Map<string, Trip[]>()
@@ -76,7 +89,7 @@ const scorecard = ({ rules, skipped }: Parsed, list: Trip[], { calls, touched }:
   })
   const broken = rules.filter(rule => by.has(rule.text)).length
   return [
-    `Rulelight: ${rules.length} rules, ${broken} broken, ${calls} calls checked this session`,
+    `Rulelight: ${rules.length} rules, ${broken} broken, ${calls} ${calls === 1 ? 'call' : 'calls'} checked this session`,
     ...rows,
     ...skipped.map(label => `➖ ${label} (not checkable)`),
   ].join('\n')
@@ -86,8 +99,8 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: NAME,
-      description: 'Rules from CLAUDE.md as live lights: scorecard, history, level, reload, replay',
-      argumentHint: '[history | flag | warn | block | reload | replay [--all]]',
+      description: 'Rules from CLAUDE.md as live lights: scorecard, panel, history, report, level, reload, replay',
+      argumentHint: '[panel | history | report | flag | warn | block | reload | replay [--all]]',
     })
     const { rules } = await load($)
     if (rules.length > 0) $.ui.toast(`Rulelight: ${rules.length} rules armed`)
@@ -112,6 +125,7 @@ export const register: Register = on => {
       await update($, seen, () => UNSEEN)
       await update($, selected, () => null)
       await update($, isCounted, () => false)
+      await update($, done, () => [])
     }
 
     return next(e)
@@ -128,12 +142,14 @@ export const register: Register = on => {
       const { rules, skipped } = await load($)
       return { text: `Rulelight read ${rules.length} checkable rules (${skipped.length} not checkable).` }
     }
-    if (arg === 'history') {
-      // Read fresh: another session in this folder may have added to it.
-      const held = await pastKey($).then(key => $.store.get(key)).catch(() => undefined)
-      const now = held === undefined ? await read($, past) : asPast(held)
-      await update($, past, () => now)
-      return { text: report(await read($, parsed), now) }
+    if (arg === 'panel') {
+      const opened = await $.ui.open({ id: PANE, title: PANE_TITLE })
+      return { text: opened.isPlaced ? 'Rulelight panel opened.' : 'This screen has no room for the panel. /rulelight report prints the same.' }
+    }
+    if (arg === 'history' || arg === 'report') {
+      const now = await fresh($)
+      const state = await read($, parsed)
+      return { text: arg === 'history' ? report(state, now) : markdown(state, now, await folder($)) }
     }
     if (arg.startsWith('replay')) {
       const argv = ['node', '--experimental-strip-types', '--no-warnings', `${$.plugin.root}/scripts/replay.ts`]
@@ -161,6 +177,7 @@ export const register: Register = on => {
       content: text('content'),
       // A file not there yet has nothing above its end.
       before: hasAppendOnly && file_path ? await $.fs.read(file_path).catch(() => '') : undefined,
+      done: await read($, done),
     }
     const hits = rules.flatMap((rule): Trip[] => {
       const what = check(rule, call)
@@ -178,7 +195,7 @@ export const register: Register = on => {
       const broken = hits.map(hit => {
         const isFirst = !wasBroken.has(hit.rule) && !firsts.has(hit.rule)
         firsts.add(hit.rule)
-        return { rule: hit.rule, isFirst }
+        return { rule: hit.rule, isFirst, what: hit.what }
       })
       const today = new Date().toISOString().slice(0, 10)
       // The history is extra: a store that cannot be written leaves the lights working, and the session is counted on a later call.
@@ -190,22 +207,28 @@ export const register: Register = on => {
       touched: { ...now.touched, ...Object.fromEntries(near.map(rule => [rule.text, (now.touched[rule.text] ?? 0) + 1])) },
     }))
     const first = hits[0]
+    const mode = await read($, level)
+    // Ordering rules: a run of the first command counts until the next file edit. A refused call did neither.
+    if (first === undefined || mode !== 'block') {
+      const ran = firstsRun(rules, call)
+      if (isEdit(call)) await update($, done, () => [])
+      else if (ran.length > 0) await update($, done, now => [...new Set([...now, ...ran])])
+    }
     if (first === undefined) return next(e)
 
     await update($, trips, list => [...list, ...hits].slice(-200))
     $.ui.toast(`Rule broken: ${first.label}`)
 
-    const mode = await read($, level)
     const rule = `the project rule "${first.label}" (${first.what})`
     if (mode === 'block') {
       return { deny: `${NAME}: this call breaks ${rule}. It was not run. Do not retry it; tell the user.` }
     }
-    const ran = await next(e)
-    if (mode !== 'warn' || ran.deny !== undefined) return ran
+    const result = await next(e)
+    if (mode !== 'warn' || result.deny !== undefined) return result
 
     return {
-      ...ran,
-      context: [...(ran.context ?? []), `${NAME}: that call broke ${rule}. Tell the user, and do not repeat it.`],
+      ...result,
+      context: [...(result.context ?? []), `${NAME}: that call broke ${rule}. Tell the user, and do not repeat it.`],
     }
     // A light that fails must never stop work: the call goes on.
   }).catch(($, e, next) => next(e))
@@ -282,7 +305,7 @@ export const register: Register = on => {
           <Text color={broken > 0 ? 'error' : undefined} dimColor={broken === 0}>
             {state.rules.length > MAX_LIGHTS ? `+${state.rules.length - MAX_LIGHTS} ` : ''}
             {broken === 0 ? `${state.rules.length} rules kept` : `${broken} of ${state.rules.length} rules broken`}
-            {` · ${tally.calls} calls checked`}
+            {` · ${tally.calls} ${tally.calls === 1 ? 'call' : 'calls'} checked`}
             {state.skipped.length > 0 ? ` · ${state.skipped.length} not checkable` : ''}{' '}
           </Text>
           <Button key="open" label={open ? 'Hide' : 'Rules'} onPress={() => update($, isOpen, now => !now)} />
@@ -292,6 +315,8 @@ export const register: Register = on => {
             label={LEVEL_LABEL[mode]}
             onPress={() => update($, level, now => LEVELS[(LEVELS.indexOf(now) + 1) % LEVELS.length] ?? 'flag')}
           />
+          <Text> </Text>
+          <Button key="panel" label="Panel" onPress={() => void $.ui.open({ id: PANE, title: PANE_TITLE })} />
           <Text> </Text>
           <Button
             key="copy"
@@ -308,6 +333,88 @@ export const register: Register = on => {
         {open && state.skipped.length > MAX_SKIPPED && (
           <Text dimColor>– {state.skipped.length - MAX_SKIPPED} more not checkable</Text>
         )}
+      </Box>
+    )
+  })
+
+  // The panel: every rule with this session's light, its trend over the last sessions, and what to change.
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+    const state = await read($, parsed)
+    const list = await read($, trips)
+    const tally = await read($, seen)
+    const history = await read($, past)
+    const mode = await read($, level)
+    const by = byRule(list)
+    const todo = advice(state, history)
+    const { Box, Button, Text } = $.ui.resolve(e)
+
+    if (state.rules.length === 0 && state.skipped.length === 0) {
+      return <Text dimColor>No rules found. Write them as list items in CLAUDE.md or AGENTS.md.</Text>
+    }
+    const broken = state.rules.filter(rule => by.has(rule.text)).length
+    const kept = state.rules.filter(rule => !by.has(rule.text) && (tally.touched[rule.text] ?? 0) > 0).length
+
+    return (
+      <Box flexDirection="column">
+        <Text weight="bold">
+          This session: {broken} broken · {kept} kept · {state.rules.length - broken - kept} not tested · {tally.calls}{' '}
+          {tally.calls === 1 ? 'call' : 'calls'} checked
+        </Text>
+        <Text dimColor>
+          {history.sessions} sessions counted in this folder{history.since ? ` since ${history.since}` : ''}
+        </Text>
+        <Box>
+          <Button
+            key="pane-level"
+            label={`Level: ${LEVEL_LABEL[mode]}`}
+            onPress={() => update($, level, now => LEVELS[(LEVELS.indexOf(now) + 1) % LEVELS.length] ?? 'flag')}
+          />
+          <Text> </Text>
+          <Button
+            key="pane-copy"
+            label="Copy report"
+            onPress={async () => {
+              const text = markdown(state, await fresh($), await folder($))
+              const copied = await $.ui.copy({ text, surface: e.surface })
+              $.ui.toast(copied.isCopied ? 'Report copied as Markdown' : 'Could not copy the report')
+            }}
+          />
+        </Box>
+        <Text> </Text>
+        {state.rules.map(rule => {
+          const hits = by.get(rule.text) ?? []
+          const tested = tally.touched[rule.text] ?? 0
+          const held = history.rules[rule.text]
+          return (
+            <Box flexDirection="column">
+              <Text color={hits.length > 0 ? 'error' : tested > 0 ? 'success' : undefined} dimColor={hits.length === 0 && tested === 0}>
+                {hits.length > 0 || tested > 0 ? '●' : '○'} {rule.label}
+                {hits.length > 0 ? ` · broken ${hits.length}×` : tested > 0 ? ` · kept · tested ${tested}×` : ' · not tested yet'}
+              </Text>
+              {held !== undefined && held.armed > 0 && (
+                <Text dimColor>
+                  {'  '}broken in {held.broken} of {held.armed} sessions{held.recent ? ` · ${trend(held.recent)}` : ''}
+                </Text>
+              )}
+              {hits.length > 0 && <Text dimColor>{'  '}{hits.at(-1)?.what}</Text>}
+              {hits.length === 0 && held?.last !== undefined && (
+                <Text dimColor>
+                  {'  '}latest break {held.last.day}: {held.last.what}
+                </Text>
+              )}
+            </Box>
+          )
+        })}
+        {state.skipped.slice(0, MAX_SKIPPED).map(label => (
+          <Text dimColor>– {label} · not checkable</Text>
+        ))}
+        {todo.length > 0 && <Text> </Text>}
+        {todo.length > 0 && <Text weight="bold">What to change</Text>}
+        {todo.slice(0, 6).map(line => (
+          <Text>• {line}</Text>
+        ))}
+        <Text> </Text>
+        <Text dimColor>✗ broken · ✓ kept · · no call came near it. Oldest session first.</Text>
       </Box>
     )
   })
