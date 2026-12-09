@@ -60,7 +60,7 @@ Rules it cannot turn into a check ("small commits that say why") are listed as "
   - *Block*: the call is refused before it runs.
 - **In the transcript**, the tool call that broke a rule gets a red line under it naming the rule.
 - **Copy scorecard** copies the session's results as text.
-- **History.** `/rulelight history` lists, for this project across sessions, how many sessions broke each rule, most broken first. A rule broken in many sessions is one to rewrite. A rule no call ever came near is listed as such. A light's detail line shows the same count. The history is a small file on your machine, counted from the day you install 0.4.0; a rule you rewrite starts again at zero, so you can see whether the new wording works.
+- **History.** `/rulelight history` lists, for this project across sessions, how many sessions broke each rule, most broken first. A rule broken in many sessions is one to rewrite. A rule no call ever came near is listed as such. A light's detail line shows the same count. The history is a small file on your machine, counted from the day you install 0.4.0 or later, and the report says which day that was. A rule you rewrite starts again at zero, so you can see whether the new wording works. Sessions running at the same time in one folder add to the same counts.
 - Edits to `CLAUDE.md` are picked up at your next prompt. `/clear` resets the lights.
 
 Commands: `/rulelight` prints the scorecard. `/rulelight history` prints the counts across sessions. `/rulelight flag`, `warn` or `block` sets the level. `/rulelight reload` reads the rules again. `/rulelight replay` scores this project's past sessions against today's rules; `--all` does every project. Replay needs Node 22.6 or later and reads only the transcripts already on your disk.
@@ -70,6 +70,7 @@ Commands: `/rulelight` prints the scorecard. `/rulelight history` prints the cou
 - The checks match the text of tool calls. A file written from inside a script (a Python heredoc, say) is not seen, and a rule can be phrased in a way the parser does not recognise.
 - Only rules written as list items are read.
 - A red light means "this call matched a rule", not "the agent did wrong": you may have asked for that call.
+- In the history, "no call came near it" does not mean the agent never read the rule: only tool calls are seen.
 - Replay uses the rules as written today, not as they stood when each session ran.
 
 ## Related work
@@ -79,7 +80,7 @@ Rulelight's parts exist separately elsewhere: Boucle-framework `enforce` turns t
 ## Development
 
 ```
-node --experimental-strip-types --test test/rules.node.mjs
+node --experimental-strip-types --test test/*.node.mjs
 claude plugin test .
 claude plugin validate .
 ```
