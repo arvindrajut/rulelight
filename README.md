@@ -60,9 +60,10 @@ Rules it cannot turn into a check ("small commits that say why") are listed as "
   - *Block*: the call is refused before it runs.
 - **In the transcript**, the tool call that broke a rule gets a red line under it naming the rule.
 - **Copy scorecard** copies the session's results as text.
+- **History.** `/rulelight history` lists, for this project across sessions, how many sessions broke each rule, most broken first. A rule broken in many sessions is one to rewrite. A rule no call ever came near is listed as such. A light's detail line shows the same count. The history is a small file on your machine, counted from the day you install 0.4.0; a rule you rewrite starts again at zero, so you can see whether the new wording works.
 - Edits to `CLAUDE.md` are picked up at your next prompt. `/clear` resets the lights.
 
-Commands: `/rulelight` prints the scorecard. `/rulelight flag`, `warn` or `block` sets the level. `/rulelight reload` reads the rules again. `/rulelight replay` scores this project's past sessions against today's rules; `--all` does every project. Replay needs Node 22.6 or later and reads only the transcripts already on your disk.
+Commands: `/rulelight` prints the scorecard. `/rulelight history` prints the counts across sessions. `/rulelight flag`, `warn` or `block` sets the level. `/rulelight reload` reads the rules again. `/rulelight replay` scores this project's past sessions against today's rules; `--all` does every project. Replay needs Node 22.6 or later and reads only the transcripts already on your disk.
 
 ## Limits
 
