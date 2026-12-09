@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import { NO_PAST, asPast, report, tally } from '../hooks/history.ts'
+import { NO_PAST, advice, asPast, markdown, report, tally, trend } from '../hooks/history.ts'
 
 const A = 'Never run `./deploy`.'
 const B = 'Do not touch `.env`.'
@@ -22,18 +22,21 @@ test('a session is counted once, a broken rule once per session, and every break
   assert.deepEqual(past, {
     sessions: 1,
     since: '2026-12-08',
-    rules: { [A]: { armed: 1, tested: 1, broken: 1, breaks: 2 }, [B]: { armed: 1, tested: 0, broken: 0, breaks: 0 } },
+    rules: {
+      [A]: { armed: 1, tested: 1, broken: 1, breaks: 2, recent: 'b' },
+      [B]: { armed: 1, tested: 0, broken: 0, breaks: 0, recent: 'u' },
+    },
   })
   // The next session keeps the rule: armed and tested rise, broken does not.
   past = tally(past, news({ isNewSession: true, tested: [A], today: '2026-12-20' }))
-  assert.deepEqual(past.rules[A], { armed: 2, tested: 2, broken: 1, breaks: 2 })
+  assert.deepEqual(past.rules[A], { armed: 2, tested: 2, broken: 1, breaks: 2, recent: 'bk' })
   assert.equal(past.sessions, 2)
   assert.equal(past.since, '2026-12-08')
 })
 
 test('a rule added in the middle of a session is armed in that session', () => {
   const past = tally(tally(NO_PAST, news({ isNewSession: true })), news({ rules: [A, B, 'new'], tested: ['new'] }))
-  assert.deepEqual(past.rules.new, { armed: 1, tested: 1, broken: 0, breaks: 0 })
+  assert.deepEqual(past.rules.new, { armed: 1, tested: 1, broken: 0, breaks: 0, recent: 'k' })
 })
 
 test('the input is not changed, so a lost race can be tried again from a fresh read', () => {
@@ -82,4 +85,60 @@ test('the report lists the most broken rule first and says what it cannot know',
   assert.match(lines[6], /1 rule not checkable/)
   assert.match(report(parsed, NO_PAST), /nothing counted/)
   assert.match(report({ rules: [], skipped: [] }, past), /no checkable rules/)
+})
+
+test('the trend holds one mark per session, the worst the session reached, and at most ten', () => {
+  let past = NO_PAST
+  // Session 1 never comes near A; session 2 keeps it; session 3 keeps it, then breaks it, then keeps it again.
+  past = tally(past, news({ isNewSession: true }))
+  past = tally(past, news({ isNewSession: true, tested: [A] }))
+  past = tally(past, news({ isNewSession: true, tested: [A] }))
+  past = tally(past, news({ broken: [{ rule: A, isFirst: true, what: 'Bash: ./deploy prod' }], today: '2026-12-09' }))
+  past = tally(past, news({ tested: [A] }))
+  assert.equal(past.rules[A].recent, 'ukb')
+  assert.equal(trend(past.rules[A].recent), '·✓✗')
+  assert.deepEqual(past.rules[A].last, { day: '2026-12-09', what: 'Bash: ./deploy prod' })
+  assert.equal(past.rules[B].recent, 'uuu')
+  for (let i = 0; i < 12; i += 1) past = tally(past, news({ isNewSession: true }))
+  assert.equal(past.rules[A].recent, 'uuuuuuuuuu')
+  // The latest break outlives the trend, and both survive a read back from the store.
+  assert.deepEqual(asPast(JSON.parse(JSON.stringify(past))), past)
+  assert.equal(asPast({ sessions: 1, rules: { [A]: { armed: 1, tested: 0, broken: 0, breaks: 0, recent: 'xyz', last: 4 } } }).rules[A].recent, undefined)
+  assert.match(report({ rules: [{ label: 'deploy', text: A, checks: [] }], skipped: [] }, past), /latest break 2026-12-09: Bash: \.\/deploy prod/)
+})
+
+test('the advice names what to rewrite, what never came up and what cannot be checked', () => {
+  const parsed = {
+    rules: [
+      { label: 'often', text: 'o', checks: [] },
+      { label: 'once', text: 'n', checks: [] },
+      { label: 'idle', text: 'i', checks: [] },
+      { label: 'fine', text: 'f', checks: [] },
+    ],
+    skipped: ['tidy'],
+  }
+  const past = {
+    sessions: 12,
+    since: '2026-12-01',
+    rules: {
+      o: { armed: 12, tested: 8, broken: 5, breaks: 9, recent: 'bkbbkubkbb', last: { day: '2026-12-09', what: 'Bash: npm i | x' } },
+      n: { armed: 12, tested: 6, broken: 1, breaks: 1, recent: 'kkkkukkkkb' },
+      i: { armed: 12, tested: 0, broken: 0, breaks: 0, recent: 'uuuuuuuuuu' },
+      f: { armed: 12, tested: 7, broken: 0, breaks: 0, recent: 'kkukkkkukk' },
+    },
+  }
+  assert.deepEqual(advice(parsed, past), [
+    'Rewrite or block "often": broken in 5 of the 8 sessions that tested it.',
+    'Watch "once": the latest session broke it.',
+    '"idle" never came up in 12 sessions. It may not need to be a rule.',
+    '"tidy" cannot be checked. Name the command or path in backticks to get a light for it.',
+  ])
+  const text = markdown(parsed, past, '/Users/me/code/shop')
+  assert.match(text, /^# Rulelight report: shop\n/)
+  assert.match(text, /12 sessions since 2026-12-01 · 4 checkable rules · 2 broken at least once · 1 not checkable/)
+  // A pipe in a command must not split the table row.
+  assert.ok(text.includes('| often | 5 of 12 | 8 of 12 | ✗✓✗✗✓·✗✓✗✗ | 2026-12-09: Bash: npm i \\| x |'))
+  assert.ok(text.includes('| fine | 0 of 12 | 7 of 12 | ✓✓·✓✓✓✓·✓✓ | – |'))
+  assert.match(text, /## What to change\n\n- Rewrite or block "often"/)
+  assert.doesNotMatch(markdown(parsed, { sessions: 1, rules: {} }, '/x').replace('"tidy"', ''), /Rewrite or block/)
 })

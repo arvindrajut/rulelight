@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import { check, parseRules, touches } from '../hooks/rules.ts'
+import { check, firstsRun, isEdit, parseRules, touches } from '../hooks/rules.ts'
 
 const CWD = '/repo'
 const MD = `# Rules
@@ -106,7 +106,65 @@ test('a call that comes near a rule and keeps it counts as a test of it', () => 
   assert.deepEqual(near(bash('git status')), ['Never run ./deploy'])
   assert.deepEqual(near(bash('echo "entry 3" >> CHANGELOG.md')), ['CHANGELOG.md is append-only'])
   assert.deepEqual(near({ tool: 'Read', cwd: CWD, file_path: '/repo/.mcp.json' }), ['Do not touch'])
-  assert.deepEqual(near(bash('pnpm install')), [])
+  // Using the command the rule asks for keeps the rule.
+  assert.deepEqual(near(bash('pnpm install')), ['Use pnpm, not'])
   assert.deepEqual(near(bash('ls -la')), [])
   assert.deepEqual(near({ tool: 'Read', cwd: CWD, file_path: '/repo/src/app.py' }), [])
+})
+
+test('"run X before Y" rules: the second command needs the first since the last edit', () => {
+  const md = [
+    '- Run `npm test` before committing.',
+    '- Never push without running `pnpm lint`.',
+    '- Always run `make check` before `./release`.',
+    '- Do not run `git tag` before `make check` passes.',
+    '- Never run `./deploy` before asking.',
+    '- Think before committing.',
+  ].join('\n')
+  const { rules: ordered, skipped: left } = parseRules(md)
+  assert.deepEqual(
+    ordered.map(rule => rule.checks),
+    [
+      [{ kind: 'before', first: 'npm test', then: 'git commit' }],
+      [{ kind: 'before', first: 'pnpm lint', then: 'git push' }],
+      [{ kind: 'before', first: 'make check', then: './release' }],
+      [{ kind: 'before', first: 'make check', then: 'git tag' }],
+      // Not an ordering rule: it stays a forbidden command.
+      [{ kind: 'command', fragment: './deploy' }],
+    ],
+  )
+  assert.deepEqual(left, [])
+  const [commit, push] = ordered
+  const at = (command, done = []) => ({ tool: 'Bash', cwd: CWD, command, done })
+
+  assert.match(check(commit, at('git commit -m "x"')), /no npm test since the last edit/)
+  assert.equal(check(commit, at('git commit -m "x"', ['npm test'])), null)
+  assert.equal(check(commit, at('npm test && git commit -m "x"')), null)
+  assert.match(check(commit, at('git commit -m "x" && npm test')), /no npm test/)
+  // Other commands are not this rule's business, and a mention is not a run.
+  assert.equal(check(commit, at('git status')), null)
+  assert.equal(check(commit, at('echo "git commit"')), null)
+  assert.equal(check(commit, { tool: 'Edit', cwd: CWD, file_path: '/repo/a.ts' }), null)
+  assert.match(check(push, at('git push origin main')), /no pnpm lint/)
+
+  // Both halves come near the rule; a test run is remembered until a file is edited.
+  assert.ok(touches(commit, at('npm test')))
+  assert.ok(touches(commit, at('git commit -m x')))
+  assert.ok(!touches(commit, at('ls')))
+  assert.deepEqual(firstsRun(ordered, at('npm test -- --watch=false')), ['npm test'])
+  assert.deepEqual(firstsRun(ordered, at('pnpm lint && make check')), ['pnpm lint', 'make check'])
+  assert.deepEqual(firstsRun(ordered, at('cat package.json')), [])
+  assert.ok(isEdit({ tool: 'Edit', cwd: CWD, file_path: '/repo/a.ts' }))
+  assert.ok(!isEdit(at('npm test')))
+})
+
+test('"use X, not Y": running X keeps the rule, running Y breaks it', () => {
+  const { rules: [pnpm, uv] } = parseRules('- Use `pnpm`, not `npm`.\n- Use `uv run` instead of `python`.\n')
+  assert.deepEqual(pnpm.checks, [{ kind: 'command', fragment: 'npm', prefer: 'pnpm' }])
+  assert.deepEqual(uv.checks, [{ kind: 'command', fragment: 'python', prefer: 'uv run' }])
+  assert.ok(touches(pnpm, bash('pnpm install')))
+  assert.equal(check(pnpm, bash('pnpm install')), null)
+  assert.match(check(pnpm, bash('npm install')), /npm install/)
+  assert.ok(touches(uv, bash('uv run pytest')))
+  assert.ok(!touches(pnpm, bash('ls')))
 })
