@@ -1,12 +1,13 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Level, Parsed, Seen, Trip } from '../types'
+import type { Level, Parsed, Past, Seen, Trip } from '../types'
 import { check, parseRules, touches } from './rules'
 
 const NAME = 'rulelight'
 const NONE: Parsed = { rules: [], skipped: [] }
 const UNSEEN: Seen = { calls: 0, touched: {} }
+const NO_PAST: Past = { sessions: 0, rules: {} }
 const LEVELS: Level[] = ['flag', 'warn', 'block']
 const LEVEL_LABEL: Record<Level, string> = { flag: 'Flag only', warn: 'Warn agent', block: 'Block' }
 // A band has a size limit its rows share: past this many lights the rest are counted.
@@ -16,6 +17,7 @@ const MAX_SKIPPED = 8
 const parsed = atom({ plugin: 'rulelight', key: 'parsed' } as const, NONE, { shape: 'parsed-2' })
 const trips = atom({ plugin: 'rulelight', key: 'trips' } as const, [], { shape: 'trips-2' })
 const seen = atom({ plugin: 'rulelight', key: 'seen' } as const, UNSEEN, { shape: 'seen-1' })
+const past = atom({ plugin: 'rulelight', key: 'past' } as const, NO_PAST, { shape: 'past-1' })
 const level = atom({ plugin: 'rulelight', key: 'level' } as const, 'flag')
 const isOpen = atom({ plugin: 'rulelight', key: 'isOpen' } as const, false)
 const selected = atom({ plugin: 'rulelight', key: 'selected' } as const, null)
@@ -34,6 +36,46 @@ const load = async ($: EngineInterface): Promise<Parsed> => {
   // Written only when the rules changed, so an unchanged file redraws nothing.
   if (JSON.stringify(next) !== JSON.stringify(await read($, parsed))) await update($, parsed, () => next)
   return next
+}
+
+/** The history is kept per project folder, in the plugin's own store on this machine. */
+const pastKey = (cwd: string) => `past:${cwd}`
+const asPast = (value: unknown): Past => {
+  const held = value as Partial<Past> | null | undefined
+  return typeof held?.sessions === 'number' && typeof held.rules === 'object' && held.rules !== null
+    ? (held as Past)
+    : NO_PAST
+}
+
+/** Adds one call's news to the project's history. Sessions share the store, so a lost race is tried again. */
+const record = async ($: EngineInterface, cwd: string, change: (now: Past) => Past) => {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const held = await $.store.get(pastKey(cwd), { isVersioned: true })
+    const next = change(asPast(held.value))
+    const { isSet } = await $.store.set(pastKey(cwd), next, { ifVersion: held.version })
+    if (isSet) return update($, past, () => next)
+  }
+}
+
+/** Which rules go red most often: the ones to rewrite first, then the ones no call ever comes near. */
+const history = ({ rules }: Parsed, { sessions, rules: held }: Past) => {
+  const of = (text: string) => held[text] ?? { armed: 0, tested: 0, broken: 0, breaks: 0 }
+  const rows = rules
+    .map(rule => ({ label: rule.label, ...of(rule.text) }))
+    .sort((a, b) => b.broken - a.broken || b.breaks - a.breaks || b.tested - a.tested)
+    .map(({ label, armed, tested, broken, breaks }) =>
+      broken > 0
+        ? `❌ ${label}: broken in ${broken} of ${armed} sessions (${breaks} calls), tested in ${tested}`
+        : tested > 0
+          ? `✅ ${label}: tested in ${tested} of ${armed} sessions, never broken`
+          : `⚪ ${label}: no call came near it in ${armed} sessions`,
+    )
+  return [
+    `Rulelight history: ${sessions} ${sessions === 1 ? 'session' : 'sessions'} in this folder, most broken first`,
+    ...rows,
+    'Counts start when this version was installed, and a rule you rewrite starts again at zero. ' +
+      'For sessions before that, run /rulelight replay.',
+  ].join('\n')
 }
 
 /** Trips by the text of the rule they broke: a rule keeps its history when the file is reordered. */
@@ -63,11 +105,14 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: NAME,
-      description: 'Rules from CLAUDE.md as live lights: scorecard, level, reload, replay',
-      argumentHint: '[flag | warn | block | reload | replay [--all]]',
+      description: 'Rules from CLAUDE.md as live lights: scorecard, history, level, reload, replay',
+      argumentHint: '[history | flag | warn | block | reload | replay [--all]]',
     })
     const { rules } = await load($)
     if (rules.length > 0) $.ui.toast(`Rulelight: ${rules.length} rules armed`)
+    // The history is extra: a store that cannot be read leaves the lights working.
+    const held = await $.store.get(pastKey(await $.session.cwd())).catch(() => undefined)
+    await update($, past, () => asPast(held))
 
     return next(e)
   })
@@ -99,6 +144,10 @@ export const register: Register = on => {
     if (arg === 'reload') {
       const { rules, skipped } = await load($)
       return { text: `Rulelight read ${rules.length} checkable rules (${skipped.length} not checkable).` }
+    }
+    if (arg === 'history') {
+      const held = await $.store.get(pastKey(await $.session.cwd())).catch(() => undefined)
+      return { text: history(await read($, parsed), asPast(held)) }
     }
     if (arg.startsWith('replay')) {
       const argv = ['node', '--experimental-strip-types', '--no-warnings', `${$.plugin.root}/scripts/replay.ts`]
@@ -133,6 +182,29 @@ export const register: Register = on => {
     })
     // A rule counts as tested when a call came near it, whether it kept the rule or broke it.
     const near = rules.filter(rule => hits.some(hit => hit.rule === rule.text) || touches(rule, call))
+    // The history counts sessions, so it needs what is new to this one: its first call, a rule's first test or break.
+    const before = await read($, seen)
+    const wasBroken = new Set((await read($, trips)).map(trip => trip.rule))
+    const isFirstCall = before.calls === 0
+    const tested = near.filter(rule => before.touched[rule.text] === undefined).map(rule => rule.text)
+    if (isFirstCall || tested.length > 0 || hits.length > 0) {
+      await record($, call.cwd, now => {
+        const held = { ...now.rules }
+        const bump = (text: string, add: Partial<Past['rules'][string]>) => {
+          const one = held[text] ?? { armed: 1, tested: 0, broken: 0, breaks: 0 }
+          held[text] = {
+            armed: one.armed + (add.armed ?? 0),
+            tested: one.tested + (add.tested ?? 0),
+            broken: one.broken + (add.broken ?? 0),
+            breaks: one.breaks + (add.breaks ?? 0),
+          }
+        }
+        if (isFirstCall) for (const rule of rules) held[rule.text] ? bump(rule.text, { armed: 1 }) : bump(rule.text, {})
+        for (const text of tested) bump(text, { tested: 1 })
+        for (const hit of hits) bump(hit.rule, { breaks: 1, broken: wasBroken.has(hit.rule) ? 0 : 1 })
+        return { sessions: now.sessions + (isFirstCall ? 1 : 0), rules: held }
+      }).catch(() => undefined)
+    }
     await update($, seen, now => ({
       calls: now.calls + 1,
       touched: { ...now.touched, ...Object.fromEntries(near.map(rule => [rule.text, (now.touched[rule.text] ?? 0) + 1])) },
@@ -179,6 +251,7 @@ export const register: Register = on => {
 
     const list = await read($, trips)
     const tally = await read($, seen)
+    const held = (await read($, past)).rules
     const by = byRule(list)
     const broken = state.rules.filter(rule => by.has(rule.text)).length
     const open = await read($, isOpen)
@@ -200,6 +273,9 @@ export const register: Register = on => {
             : tested > 0
               ? ` · kept · tested ${tested}×`
               : ' · not tested yet'}
+          {(held[rule.text]?.armed ?? 0) > 1
+            ? ` · all sessions: broken in ${held[rule.text]?.broken} of ${held[rule.text]?.armed}`
+            : ''}
         </Text>
       )
     }
