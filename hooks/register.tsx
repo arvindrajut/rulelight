@@ -1,13 +1,14 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Level, Parsed, Past, Seen, Trip } from '../types'
+import type { Level, Parsed, Seen, Trip } from '../types'
+import { NO_PAST, asPast, report, tally } from './history'
+import type { News } from './history'
 import { check, parseRules, touches } from './rules'
 
 const NAME = 'rulelight'
 const NONE: Parsed = { rules: [], skipped: [] }
 const UNSEEN: Seen = { calls: 0, touched: {} }
-const NO_PAST: Past = { sessions: 0, rules: {} }
 const LEVELS: Level[] = ['flag', 'warn', 'block']
 const LEVEL_LABEL: Record<Level, string> = { flag: 'Flag only', warn: 'Warn agent', block: 'Block' }
 // A band has a size limit its rows share: past this many lights the rest are counted.
@@ -18,6 +19,9 @@ const parsed = atom({ plugin: 'rulelight', key: 'parsed' } as const, NONE, { sha
 const trips = atom({ plugin: 'rulelight', key: 'trips' } as const, [], { shape: 'trips-2' })
 const seen = atom({ plugin: 'rulelight', key: 'seen' } as const, UNSEEN, { shape: 'seen-1' })
 const past = atom({ plugin: 'rulelight', key: 'past' } as const, NO_PAST, { shape: 'past-1' })
+// The folder the session started in names its history; a later `cd` does not move it.
+const home = atom({ plugin: 'rulelight', key: 'home' } as const, null)
+const isCounted = atom({ plugin: 'rulelight', key: 'isCounted' } as const, false)
 const level = atom({ plugin: 'rulelight', key: 'level' } as const, 'flag')
 const isOpen = atom({ plugin: 'rulelight', key: 'isOpen' } as const, false)
 const selected = atom({ plugin: 'rulelight', key: 'selected' } as const, null)
@@ -39,43 +43,20 @@ const load = async ($: EngineInterface): Promise<Parsed> => {
 }
 
 /** The history is kept per project folder, in the plugin's own store on this machine. */
-const pastKey = (cwd: string) => `past:${cwd}`
-const asPast = (value: unknown): Past => {
-  const held = value as Partial<Past> | null | undefined
-  return typeof held?.sessions === 'number' && typeof held.rules === 'object' && held.rules !== null
-    ? (held as Past)
-    : NO_PAST
-}
-
+const pastKey = async ($: EngineInterface) => `past:${(await read($, home)) ?? (await $.session.cwd())}`
 /** Adds one call's news to the project's history. Sessions share the store, so a lost race is tried again. */
-const record = async ($: EngineInterface, cwd: string, change: (now: Past) => Past) => {
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    const held = await $.store.get(pastKey(cwd), { isVersioned: true })
-    const next = change(asPast(held.value))
-    const { isSet } = await $.store.set(pastKey(cwd), next, { ifVersion: held.version })
-    if (isSet) return update($, past, () => next)
+const record = async ($: EngineInterface, news: News): Promise<boolean> => {
+  const key = await pastKey($)
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const held = await $.store.get(key, { isVersioned: true })
+    const next = tally(asPast(held.value), news)
+    const { isSet } = await $.store.set(key, next, { ifVersion: held.version })
+    if (isSet) {
+      await update($, past, () => next)
+      return true
+    }
   }
-}
-
-/** Which rules go red most often: the ones to rewrite first, then the ones no call ever comes near. */
-const history = ({ rules }: Parsed, { sessions, rules: held }: Past) => {
-  const of = (text: string) => held[text] ?? { armed: 0, tested: 0, broken: 0, breaks: 0 }
-  const rows = rules
-    .map(rule => ({ label: rule.label, ...of(rule.text) }))
-    .sort((a, b) => b.broken - a.broken || b.breaks - a.breaks || b.tested - a.tested)
-    .map(({ label, armed, tested, broken, breaks }) =>
-      broken > 0
-        ? `❌ ${label}: broken in ${broken} of ${armed} sessions (${breaks} calls), tested in ${tested}`
-        : tested > 0
-          ? `✅ ${label}: tested in ${tested} of ${armed} sessions, never broken`
-          : `⚪ ${label}: no call came near it in ${armed} sessions`,
-    )
-  return [
-    `Rulelight history: ${sessions} ${sessions === 1 ? 'session' : 'sessions'} in this folder, most broken first`,
-    ...rows,
-    'Counts start when this version was installed, and a rule you rewrite starts again at zero. ' +
-      'For sessions before that, run /rulelight replay.',
-  ].join('\n')
+  return false
 }
 
 /** Trips by the text of the rule they broke: a rule keeps its history when the file is reordered. */
@@ -111,7 +92,8 @@ export const register: Register = on => {
     const { rules } = await load($)
     if (rules.length > 0) $.ui.toast(`Rulelight: ${rules.length} rules armed`)
     // The history is extra: a store that cannot be read leaves the lights working.
-    const held = await $.store.get(pastKey(await $.session.cwd())).catch(() => undefined)
+    if (typeof e.cwd === 'string') await update($, home, now => now ?? e.cwd.replace(/\/+$/, ''))
+    const held = await pastKey($).then(key => $.store.get(key)).catch(() => undefined)
     await update($, past, () => asPast(held))
 
     return next(e)
@@ -129,6 +111,7 @@ export const register: Register = on => {
       await update($, trips, () => [])
       await update($, seen, () => UNSEEN)
       await update($, selected, () => null)
+      await update($, isCounted, () => false)
     }
 
     return next(e)
@@ -146,8 +129,11 @@ export const register: Register = on => {
       return { text: `Rulelight read ${rules.length} checkable rules (${skipped.length} not checkable).` }
     }
     if (arg === 'history') {
-      const held = await $.store.get(pastKey(await $.session.cwd())).catch(() => undefined)
-      return { text: history(await read($, parsed), asPast(held)) }
+      // Read fresh: another session in this folder may have added to it.
+      const held = await pastKey($).then(key => $.store.get(key)).catch(() => undefined)
+      const now = held === undefined ? await read($, past) : asPast(held)
+      await update($, past, () => now)
+      return { text: report(await read($, parsed), now) }
     }
     if (arg.startsWith('replay')) {
       const argv = ['node', '--experimental-strip-types', '--no-warnings', `${$.plugin.root}/scripts/replay.ts`]
@@ -185,25 +171,19 @@ export const register: Register = on => {
     // The history counts sessions, so it needs what is new to this one: its first call, a rule's first test or break.
     const before = await read($, seen)
     const wasBroken = new Set((await read($, trips)).map(trip => trip.rule))
-    const isFirstCall = before.calls === 0
+    const isNewSession = !(await read($, isCounted))
     const tested = near.filter(rule => before.touched[rule.text] === undefined).map(rule => rule.text)
-    if (isFirstCall || tested.length > 0 || hits.length > 0) {
-      await record($, call.cwd, now => {
-        const held = { ...now.rules }
-        const bump = (text: string, add: Partial<Past['rules'][string]>) => {
-          const one = held[text] ?? { armed: 1, tested: 0, broken: 0, breaks: 0 }
-          held[text] = {
-            armed: one.armed + (add.armed ?? 0),
-            tested: one.tested + (add.tested ?? 0),
-            broken: one.broken + (add.broken ?? 0),
-            breaks: one.breaks + (add.breaks ?? 0),
-          }
-        }
-        if (isFirstCall) for (const rule of rules) held[rule.text] ? bump(rule.text, { armed: 1 }) : bump(rule.text, {})
-        for (const text of tested) bump(text, { tested: 1 })
-        for (const hit of hits) bump(hit.rule, { breaks: 1, broken: wasBroken.has(hit.rule) ? 0 : 1 })
-        return { sessions: now.sessions + (isFirstCall ? 1 : 0), rules: held }
-      }).catch(() => undefined)
+    if (isNewSession || tested.length > 0 || hits.length > 0) {
+      const firsts = new Set<string>()
+      const broken = hits.map(hit => {
+        const isFirst = !wasBroken.has(hit.rule) && !firsts.has(hit.rule)
+        firsts.add(hit.rule)
+        return { rule: hit.rule, isFirst }
+      })
+      const today = new Date().toISOString().slice(0, 10)
+      // The history is extra: a store that cannot be written leaves the lights working, and the session is counted on a later call.
+      const isSaved = await record($, { rules: rules.map(rule => rule.text), isNewSession, tested, broken, today }).catch(() => false)
+      if (isSaved && isNewSession) await update($, isCounted, () => true)
     }
     await update($, seen, now => ({
       calls: now.calls + 1,
