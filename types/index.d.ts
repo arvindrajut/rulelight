@@ -17,6 +17,8 @@ export type Seen = { calls: number; touched: Record<string, number> }
 export type Past = {
   sessions: number
   rules: Record<string, { armed: number; tested: number; broken: number; breaks: number }>
+  /** The day counting began, YYYY-MM-DD. */
+  since?: string
 }
 /** What a broken rule does: light only, tell the agent, or refuse the call. */
 export type Level = 'flag' | 'warn' | 'block'
@@ -28,6 +30,8 @@ declare module 'claude-code' {
       trips: Shaped<Trip[]>
       seen: Shaped<Seen>
       past: Shaped<Past>
+      home: string | null
+      isCounted: boolean
       level: Level
       isOpen: boolean
       selected: string | null
