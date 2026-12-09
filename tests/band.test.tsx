@@ -1,4 +1,4 @@
-import { expect, test } from 'claude-code/testing'
+import { expect, mock, test } from 'claude-code/testing'
 
 const BAND = {
   plugin: 'rulelight',
@@ -23,6 +23,7 @@ test('a light per rule, red once a call breaks it', async ($, on) => {
   on('fs.ancestors', () => ({ value: [] }))
   on('fs.read', (_, e) => ({ value: String(e.path).endsWith('CLAUDE.md') ? MD : '' }))
   on('ui.toast', () => ({ value: undefined }))
+  mock.store(on)
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('tool.call', () => ({ result: {} }))
 
@@ -88,4 +89,15 @@ test('a light per rule, red once a call breaks it', async ($, on) => {
   const blocked = await $.tool.call({ tool: 'Bash', command: './deploy', tool_use_id: 't4' })
   expect(blocked.deny).toContain('It was not run')
   await ui.unmount()
+
+  // The history outlives the session: most broken first, and the rule no call came near says so.
+  const told = await $.command.run({
+    command: 'rulelight',
+    args: 'history',
+    origin: { kind: 'composer' },
+    presentation: { isFullscreen: false, columns: 100 },
+  })
+  expect(told.text).toContain('1 session in this folder')
+  expect(told.text).toContain('❌ Never run ./deploy: broken in 1 of 1 sessions (3 calls), tested in 1')
+  expect(told.text).toContain('✅ Do not touch .env: tested in 1 of 1 sessions, never broken')
 })
