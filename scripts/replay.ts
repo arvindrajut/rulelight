@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 
 import type { Parsed } from '../types/index.d.ts'
-import { check, parseRules } from '../hooks/rules.ts'
+import { check, firstsRun, isEdit, parseRules } from '../hooks/rules.ts'
 
 const args = process.argv.slice(2)
 const isAll = args.includes('--all')
@@ -48,6 +48,7 @@ for (const dir of existsSync(projects) ? readdirSync(projects) : []) {
     let root: string | undefined
     let isCounted = false
     let isBroken = false
+    let done: string[] = []
     for await (const line of lines) {
       let row: any
       try {
@@ -79,6 +80,7 @@ for (const dir of existsSync(projects) ? readdirSync(projects) : []) {
           old_string: typeof input.old_string === 'string' ? input.old_string : undefined,
           new_string: typeof input.new_string === 'string' ? input.new_string : undefined,
           content: typeof input.content === 'string' ? input.content : undefined,
+          done,
         }
         for (const rule of rules) {
           const what = check(rule, call)
@@ -90,6 +92,7 @@ for (const dir of existsSync(projects) ? readdirSync(projects) : []) {
           tallies.set(key, tally)
           isBroken = true
         }
+        done = isEdit(call) ? [] : [...new Set([...done, ...firstsRun(rules, call)])]
       }
     }
     if (isBroken) sessionsBroken += 1
