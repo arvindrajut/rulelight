@@ -23,7 +23,18 @@ test('a light per rule, red once a call breaks it', async ($, on) => {
   on('fs.ancestors', () => ({ value: [] }))
   on('fs.read', (_, e) => ({ value: String(e.path).endsWith('CLAUDE.md') ? MD : '' }))
   on('ui.toast', () => ({ value: undefined }))
-  mock.store(on)
+  // Three earlier sessions in this folder, two of which broke the deploy rule; and a value no version wrote.
+  mock.store(on, {
+    'past:/repo': {
+      sessions: 3,
+      since: '2026-12-01',
+      rules: {
+        'Never run `./deploy`.': { armed: 3, tested: 3, broken: 2, breaks: 2 },
+        'Do not touch `.env`.': { armed: 3, tested: 0, broken: 0, breaks: 0 },
+        'A rule since deleted.': 'not a count',
+      },
+    },
+  })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('tool.call', () => ({ result: {} }))
 
@@ -50,6 +61,7 @@ test('a light per rule, red once a call breaks it', async ($, on) => {
   // A light is a button: pressing it names its rule.
   await ui.press({ key: 'rule-0' })
   expect((await ui.find({ type: 'Text', text: /Never run/ }))?.text).toContain('broken 1×')
+  expect((await ui.find({ type: 'Text', text: /Never run/ }))?.text).toContain('all sessions: broken in 3 of 4')
   await ui.press({ key: 'rule-1' })
   expect((await ui.find({ type: 'Text', text: /Do not touch/ }))?.text).toContain('kept · tested 1×')
 
@@ -97,7 +109,9 @@ test('a light per rule, red once a call breaks it', async ($, on) => {
     origin: { kind: 'composer' },
     presentation: { isFullscreen: false, columns: 100 },
   })
-  expect(told.text).toContain('1 session in this folder')
-  expect(told.text).toContain('❌ Never run ./deploy: broken in 1 of 1 sessions (3 calls), tested in 1')
-  expect(told.text).toContain('✅ Do not touch .env: tested in 1 of 1 sessions, never broken')
+  expect(told.text).toContain('4 sessions in this folder since 2026-12-01')
+  expect(told.text).toContain('❌ Never run ./deploy: broken in 3 of 4 sessions (5 calls), tested in 4')
+  expect(told.text).toContain('✅ Do not touch .env: tested in 1 of 4 sessions, never broken')
+  expect(told.text).toContain('1 rule not checkable')
+  expect(told.text).not.toContain('since deleted')
 })
