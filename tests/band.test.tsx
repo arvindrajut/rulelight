@@ -115,3 +115,71 @@ test('a light per rule, red once a call breaks it', async ($, on) => {
   expect(told.text).toContain('1 rule not checkable')
   expect(told.text).not.toContain('since deleted')
 })
+
+const PANEL = {
+  plugin: 'rulelight',
+  component: 'Pane',
+  requestId: 'rulelight',
+  props: {
+    title: 'Rulelight',
+    isFocused: false,
+    bodyColumns: 60,
+    placement: 'dock',
+    scroll: { offset: 0, bodyRows: 30 },
+    view: {},
+  },
+} as const
+
+test('tests before a commit, the panel, and the report', async ($, on) => {
+  const md = '- Run `npm test` before committing.\n- Do not touch `.env`.\n- Code must be tidy.\n'
+  on('command.register', () => ({ value: { command: 'rulelight' } }))
+  on('session.cwd', () => ({ value: '/shop' }))
+  on('fs.ancestors', () => ({ value: [] }))
+  on('fs.read', (_, e) => ({ value: String(e.path).endsWith('CLAUDE.md') ? md : '' }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  // What 0.4 stored: counts with no trend. It is read as it is.
+  mock.store(on, {
+    'past:/shop': {
+      sessions: 3,
+      since: '2026-12-01',
+      rules: { 'Run `npm test` before committing.': { armed: 3, tested: 3, broken: 2, breaks: 2 } },
+    },
+  })
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('tool.call', () => ({ result: {} }))
+  const run = (args: string) =>
+    $.command.run({ command: 'rulelight', args, origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 100 } })
+
+  await $.session.start({ cwd: '/shop', surface: 'desktop', isInteractive: true })
+  await run('block')
+
+  // Tests ran, so the commit goes through.
+  await $.tool.call({ tool: 'Bash', command: 'npm test', tool_use_id: 'a1' })
+  expect((await $.tool.call({ tool: 'Bash', command: 'git commit -m "one"', tool_use_id: 'a2' })).deny).toBeUndefined()
+  // An edit makes that run stale: the next commit is refused until the tests run again.
+  await $.tool.call({ tool: 'Edit', file_path: '/shop/a.ts', old_string: 'a', new_string: 'b', tool_use_id: 'a3' })
+  const refused = await $.tool.call({ tool: 'Bash', command: 'git commit -m "two"', tool_use_id: 'a4' })
+  expect(refused.deny).toContain('no npm test since the last edit')
+  expect((await $.tool.call({ tool: 'Bash', command: 'npm test && git commit -m "two"', tool_use_id: 'a5' })).deny).toBeUndefined()
+
+  expect((await run('panel')).text).toBe('Rulelight panel opened.')
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANEL, surface })
+    expect((await ui.find({ type: 'Text', text: /This session/ }))?.text).toContain('1 broken · 0 kept · 1 not tested · 5 calls checked')
+    expect((await ui.find({ type: 'Text', text: /sessions counted/ }))?.text).toContain('4 sessions counted in this folder since 2026-12-01')
+    expect((await ui.find({ type: 'Text', text: /● Run npm test/ }))?.text).toContain('broken 1×')
+    expect((await ui.find({ type: 'Text', text: /broken in 3 of 4 sessions/ }))?.text).toContain('✗')
+    expect((await ui.find({ type: 'Text', text: /○ Do not touch/ }))?.text).toContain('not tested yet')
+    expect((await ui.find({ type: 'Text', text: /tidy/ }))?.text).toContain('not checkable')
+    expect((await ui.find({ type: 'Text', text: /Rewrite or block/ }))?.text).toContain('broken in 3 of the 4 sessions that tested it')
+    await ui.unmount()
+  }
+
+  const text = (await run('report')).text ?? ''
+  expect(text).toContain('# Rulelight report: shop')
+  expect(text).toContain('| Run npm test before committing | 3 of 4 | 4 of 4 | ✗ |')
+  expect(text).toContain('no npm test since the last edit')
+  expect(text).toContain('## What to change')
+  expect((await run('history')).text).toContain('latest break')
+})
