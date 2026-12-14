@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2b2b2f"/><stop offset="1" stop-color="#151517"/>
+    </linearGradient>
+    <radialGradient id="g" cx=".38" cy=".32" r=".75">
+      <stop offset="0" stop-color="#7ee69a"/><stop offset=".55" stop-color="#30c158"/><stop offset="1" stop-color="#1f8f3e"/>
+    </radialGradient>
+    <radialGradient id="r" cx=".38" cy=".32" r=".75">
+      <stop offset="0" stop-color="#ff8a80"/><stop offset=".55" stop-color="#ff3b30"/><stop offset="1" stop-color="#c4231a"/>
+    </radialGradient>
+    <filter id="glowR" x="-1" y="-1" width="3" height="3"><feGaussianBlur stdDeviation="14"/></filter>
+    <filter id="glowG" x="-1" y="-1" width="3" height="3"><feGaussianBlur stdDeviation="10"/></filter>
+  </defs>
+  <rect x="0" y="0" width="512" height="512" rx="114" fill="url(#bg)"/>
+  <rect x="1.5" y="1.5" width="509" height="509" rx="112.5" fill="none" stroke="#ffffff" stroke-opacity=".08" stroke-width="3"/>
+  <!-- three rules, each with its light -->
+  <g>
+    <circle cx="150" cy="150" r="46" fill="#30c158" opacity=".35" filter="url(#glowG)"/>
+    <circle cx="150" cy="150" r="42" fill="url(#g)"/>
+    <rect x="222" y="132" width="180" height="36" rx="18" fill="#f5f5f7" opacity=".92"/>
+    <circle cx="150" cy="256" r="46" fill="#30c158" opacity=".35" filter="url(#glowG)"/>
+    <circle cx="150" cy="256" r="42" fill="url(#g)"/>
+    <rect x="222" y="238" width="140" height="36" rx="18" fill="#f5f5f7" opacity=".92"/>
+    <circle cx="150" cy="362" r="54" fill="#ff3b30" opacity=".6" filter="url(#glowR)"/>
+    <circle cx="150" cy="362" r="42" fill="url(#r)"/>
+    <rect x="222" y="344" width="160" height="36" rx="18" fill="#f5f5f7" opacity=".92"/>
+  </g>
+</svg>
