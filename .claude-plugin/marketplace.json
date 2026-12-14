@@ -9,5 +9,7 @@
       "source": "./",
       "description": "One light per rule in your CLAUDE.md. It turns red the moment the agent breaks that rule."
     }
-  ]
+  ],
+  "metadata": {},
+  "description": "Rulelight: one light per rule in your CLAUDE.md, red the moment the agent breaks one."
 }
